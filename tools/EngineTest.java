@@ -357,6 +357,53 @@ public class EngineTest {
         frameN(threeAt(240f, 486f, 0.45f), 14);
         check("3-finger mode still reachable after guard (" + events + ")", events.contains("MODE 3"));
 
+        // ---------- 15. 桌面图标磁吸：靠近图标被吸向中心、点击落在图标中心、滞回锁定、离开桌面目标清空后失效 ----------
+        events.clear();
+        engine.reset();
+        engine.setDeviceMotion(0f, 0f, t);
+        // 图标 A 中心 (700,814)，未吸附的指尖映射位置在 (671,814)，相差 29px，在磁吸半径内（1080×0.125=135px）
+        engine.setSnapTargets(new float[]{700f, 814f, 300f, 500f});
+        frameN(pointHand(240, 520), 15);
+        check("snap: snapped flag set (" + lastCx + "," + lastCy + ")", engine.isSnapped());
+        check("snap: cursor pulled to icon center (" + lastCx + "," + lastCy + ")",
+                Math.abs(lastCx - 700) <= 3 && Math.abs(lastCy - 814) <= 3);
+        // 捏合点击应落在外层锁定环处（接近图标中心）
+        events.clear();
+        float[][] pinch15 = pointHand(240, 520);
+        pinch15[4][0] = pinch15[8][0] - 6; pinch15[4][1] = pinch15[8][1] + 8;
+        pinch15[3][0] = pinch15[8][0] + 20; pinch15[3][1] = pinch15[8][1] + 55;
+        t += 40; feedHand(pinch15, t);
+        t += 40; feedHand(pinch15, t);
+        String c15 = firstPrefix("CLICK");
+        int ccx15 = -1, ccy15 = -1;
+        if (c15 != null) {
+            String[] xy15 = c15.split(" ")[1].split(",");
+            ccx15 = Integer.parseInt(xy15[0]);
+            ccy15 = Integer.parseInt(xy15[1]);
+        }
+        check("snap: pinch click lands on icon center (" + c15 + ")",
+                c15 != null && Math.abs(ccx15 - 700) <= 3 && Math.abs(ccy15 - 814) <= 3);
+
+        // 指尖移出手腕 +60px（画面）→ 未吸附位置约 (484,814)，离图标 A 中心约 216px > 1.3×135=175px → 脱吸
+        frameN(pointHand(300, 520), 16);
+        check("snap: releases beyond exit radius, follows finger (" + lastCx + "," + lastCy + ")",
+                !engine.isSnapped() && lastCx < 520);
+        // 指尖移回原位 → 重新进入磁吸范围并重新吸住
+        frameN(pointHand(240, 520), 16);
+        check("snap: re-locks when finger returns (" + lastCx + "," + lastCy + ")", engine.isSnapped() && Math.abs(lastCx - 698) <= 4);
+        // 指尖正对图标中心（未吸附位置 ≈ 图标中心）→ 光标精确停在图标中心
+        frameN(pointHand(230.7f, 520), 18);
+        check("snap: dead center (" + lastCx + "," + lastCy + ")", engine.isSnapped() && Math.abs(lastCx - 700) <= 2 && Math.abs(lastCy - 814) <= 2);
+        // 切到双指模式：不做磁吸
+        frameN(twoHand(240, 520), 10);
+        check("snap: disabled outside cursor mode (" + events + ")", !engine.isSnapped() && events.contains("MODE 2"));
+        // 回到单指 + 清空目标（进入其它 App）：不做磁吸
+        engine.setSnapTargets(null);
+        events.clear();
+        frameN(pointHand(240, 520), 14);
+        check("snap: no snapping when targets cleared (" + lastCx + "," + lastCy + ")",
+                !engine.isSnapped() && Math.abs(lastCx - 671) <= 3);
+
         System.out.println(events);
         if (fail == 0) System.out.println("ALL TESTS PASSED");
         else { System.out.println("FAILURES: " + fail); System.exit(1); }

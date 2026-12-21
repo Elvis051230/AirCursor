@@ -65,6 +65,8 @@ public class CursorView extends View implements Choreographer.FrameCallback {
     private final Paint tagText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF tagRect = new RectF();
     private boolean backHome = false;
+    /** 是否已吸附到桌面图标中心（由引擎磁吸状态决定） */
+    private boolean snapped = false;
 
     public CursorView(Context context) {
         super(context);
@@ -117,6 +119,14 @@ public class CursorView extends View implements Choreographer.FrameCallback {
         if (backHome != home) {
             backHome = home;
             invalidate();
+        }
+    }
+
+    /** 是否已吸附到桌面图标中心（true 时在光标外画一圈锁定环反馈）。 */
+    public void setSnapped(boolean s) {
+        if (snapped != s) {
+            snapped = s;
+            postInvalidate();
         }
     }
 
@@ -374,6 +384,20 @@ public class CursorView extends View implements Choreographer.FrameCallback {
         // 内圈细环
         ringPaint.setAlpha(120);
         canvas.drawCircle(cx, cy, r * 0.55f, ringPaint);
+
+        // 已吸附到桌面图标中心：外圈加一圈“锁定环 + 四个刻度”，提示现在点击会稳稳落在图标中心
+        if (snapped && mode == GestureEngine.MODE_CURSOR) {
+            ringPaint.setColor(color);
+            ringPaint.setAlpha(215);
+            float sr = r + 8f * dp;
+            canvas.drawCircle(cx, cy, sr, ringPaint);
+            float tick = 5f * dp;
+            float off = sr + 2.5f * dp;
+            canvas.drawLine(cx, cy - off, cx, cy - off - tick, ringPaint);
+            canvas.drawLine(cx, cy + off, cx, cy + off + tick, ringPaint);
+            canvas.drawLine(cx - off, cy, cx - off - tick, cy, ringPaint);
+            canvas.drawLine(cx + off, cy, cx + off + tick, cy, ringPaint);
+        }
 
         // 中心点
         dotPaint.setColor(Color.WHITE);

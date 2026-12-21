@@ -223,6 +223,92 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
         }
     };
 
+    // ---- 桌面图标磁吸：每隔约 0.6 秒在“单指光标模式 + 前台是桌面”时刷新一次桌面图标中心 ----
+    private static final long SNAP_POLL_MS = 600L;
+    /** 仅调试版：SIM 广播带 snap=true 时，仿真期间也保留磁吸（用于真机验证吸附/落点）。 */
+    private volatile boolean simSnap = false;
+    private float[] lastSnapTargets = null;
+    private int snapTargetCount = 0;
+    private long lastSnapLogTime = 0L;
+    /** 桌面节点枚举放到独立低优先级线程，避免主线程被无障碍 IPC 拖慢导致光标掉帧。 */
+    private ExecutorService snapExecutor = null;
+    private volatile boolean snapBusy = false;
+
+    private final Runnable snapPoller = new Runnable() {
+        @Override
+        public void run() {
+            if (!isRunning) {
+                return;
+            }
+            final ExecutorService ex = snapExecutor;
+            if (ex != null && !snapBusy) {
+                snapBusy = true;
+                try {
+                    ex.execute(() -> {
+                        try {
+                            if (isRunning) {
+                                pollSnapTargets();
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "pollSnapTargets error", t);
+                        } finally {
+                            snapBusy = false;
+                        }
+                    });
+                } catch (Throwable t) {
+                    snapBusy = false;
+                }
+            }
+            mainHandler.postDelayed(this, SNAP_POLL_MS);
+        }
+    };
+
+    private static boolean sameTargets(float[] a, float[] b) {
+        if (a == b) {
+            return true;
+        }
+        if (a == null || b == null || a.length != b.length) {
+            return false;
+        }
+        for (int i = 0; i < a.length; i++) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 刷新桌面图标中心并交给引擎做磁吸；离开桌面 / 非光标模式时清空，磁吸自动失效。 */
+    private void pollSnapTargets() {
+        GestureEngine eng = engine;
+        if (eng == null) {
+            return;
+        }
+        if ((simActive && !simSnap) || eng.getMode() != GestureEngine.MODE_CURSOR || !AirAccessibilityService.isReady()) {
+            if (snapTargetCount != 0 || lastSnapTargets != null) {
+                lastSnapTargets = null;
+                snapTargetCount = 0;
+                eng.setSnapTargets(null);
+                Diag.log(this, "SNAP off");
+            }
+            return;
+        }
+        float[] targets = AirAccessibilityService.collectHomeSnapTargets(this);
+        if (targets == null || targets.length < 2) {
+            targets = null;
+        }
+        if (!sameTargets(targets, lastSnapTargets)) {
+            lastSnapTargets = targets;
+            snapTargetCount = targets == null ? 0 : targets.length / 2;
+            eng.setSnapTargets(targets);
+            long now = SystemClock.uptimeMillis();
+            if (now - lastSnapLogTime > 1000L) {
+                lastSnapLogTime = now;
+                Diag.log(this, "SNAP targets=" + snapTargetCount);
+            }
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -253,8 +339,14 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
                     String seq = intent.getStringExtra("seq");
                     float u = intent.getFloatExtra("u", 0.5f);
                     float v = intent.getFloatExtra("v", 0.5f);
+                    if ("snapchk".equals(seq)) {
+                        // 仅调试版：输出桌面图标采集诊断信息（不启动仿真、不动光标）
+                        Diag.log(context.getApplicationContext(), AirAccessibilityService.debugSnapDump(context.getApplicationContext()));
+                        return;
+                    }
                     boolean stop = seq == null || "stop".equals(seq);
                     simActive = !stop;
+                    simSnap = !stop && intent.getBooleanExtra("snap", false);
                     if (stop) {
                         simDriver.stop();
                         engine.reset();
@@ -279,7 +371,13 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
         initHandLandmarker();
         rebuildLut(1f, 0f);
         setupMotionSensors();
+        snapExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "AirCursor-Snap");
+            t.setPriority(Thread.MIN_PRIORITY);
+            return t;
+        });
         mainHandler.postDelayed(watchdog, 3000L);
+        mainHandler.postDelayed(snapPoller, 800L);
     }
 
     @Override
@@ -317,6 +415,10 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
             }
             if (analysisExecutor != null) {
                 analysisExecutor.shutdownNow();
+            }
+            if (snapExecutor != null) {
+                snapExecutor.shutdownNow();
+                snapExecutor = null;
             }
             if (handLandmarker != null) {
                 handLandmarker.close();
@@ -1069,8 +1171,10 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
 
     @Override
     public void onCursorMove(final float x, final float y) {
+        final boolean isSnapped = engine != null && engine.isSnapped();
         post(() -> {
             if (overlayAdded && cursorView != null) {
+                cursorView.setSnapped(isSnapped);
                 cursorView.setTarget(x, y);
             }
         });
@@ -1080,6 +1184,7 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
     public void onCursorHide() {
         post(() -> {
             if (overlayAdded && cursorView != null) {
+                cursorView.setSnapped(false);
                 cursorView.hideCursor();
             }
         });
@@ -1091,6 +1196,7 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
         Diag.log(this, "EVENT mode=" + mode + (simActive ? " (sim)" : ""));
         post(() -> {
             if (cursorView != null) {
+                cursorView.setSnapped(false);
                 cursorView.setMode(mode);
                 cursorView.setBackHome(engine.isBackHomeZone());
             }

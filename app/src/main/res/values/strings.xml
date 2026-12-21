@@ -2,5 +2,5 @@
 <resources>
     <string name="app_name">隔空光标</string>
     <string name="acc_label">隔空光标 · 手势操控服务</string>
-    <string name="acc_desc">用于执行隔空光标发出的点击、滑动与返回操作。本服务不读取屏幕内容，只负责代替手指完成单指点击、双指滑动、三指返回。</string>
+    <string name="acc_desc">用于代替手指执行单指点击、双指滑动、三指返回/回主页。仅当系统桌面在前台时读取桌面图标的位置（用于光标靠近图标时自动磁吸到图标中心），进入其它任何应用都不读取界面内容。</string>
 </resources>

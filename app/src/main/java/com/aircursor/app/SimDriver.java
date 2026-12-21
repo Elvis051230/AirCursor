@@ -249,14 +249,20 @@ final class SimDriver {
         float tx = camXForScreenU(u);
         float ty = camYForScreenV(v);
         float sx = 208f, sy = 200f; // 起始食指尖（屏幕中心附近）
+        // 目标贴近屏幕底部（如桌面底部常用栏图标）时，全尺寸手型的手腕会被画面下沿裁掉，
+        // 按所需比例缩小手型（等效真机上手离摄像头稍远一点），保证整只手都在画面内。
+        float s = 1f;
+        if (ty + 280f > IMG_H - 8) {
+            s = Math.max(0.3f, (IMG_H - 8 - ty) / 280f);
+        }
         for (int i = 0; i < 8; i++) plan.add(pointAtTip(sx, sy, true));
         for (int i = 1; i <= 10; i++) {
             float k = i / 10f;
             plan.add(pointAtTip(sx + (tx - sx) * k, sy + (ty - sy) * k, true));
         }
-        for (int i = 0; i < 30; i++) plan.add(pointAtTip(tx, ty, true));
-        for (int i = 0; i < 6; i++) plan.add(pinchAtTip(tx, ty));
-        for (int i = 0; i < 8; i++) plan.add(pointAtTip(tx, ty, true));
+        for (int i = 0; i < 30; i++) plan.add(pointAtTipScaled(tx, ty, s));
+        for (int i = 0; i < 6; i++) plan.add(pinchAtTipScaled(tx, ty, s));
+        for (int i = 0; i < 8; i++) plan.add(pointAtTipScaled(tx, ty, s));
         for (int i = 0; i < 10; i++) plan.add("NOHAND");
     }
 
@@ -521,6 +527,26 @@ final class SimDriver {
         p[4][0] = tipX - 6f;  p[4][1] = tipY + 8f;
         p[3][0] = tipX + 20f; p[3][1] = tipY + 55f;
         return p;
+    }
+
+    /** 以食指尖为锚点缩放后的单指手型。 */
+    private static float[][] pointAtTipScaled(float tipX, float tipY, float s) {
+        return scaleAboutTip(pointAtTip(tipX, tipY, true), tipX, tipY, s);
+    }
+
+    /** 以食指尖为锚点缩放后的捏合手型。 */
+    private static float[][] pinchAtTipScaled(float tipX, float tipY, float s) {
+        return scaleAboutTip(pinchAtTip(tipX, tipY), tipX, tipY, s);
+    }
+
+    private static float[][] scaleAboutTip(float[][] p, float tipX, float tipY, float s) {
+        if (s >= 0.999f) return p;
+        float[][] q = new float[21][2];
+        for (int i = 0; i < 21; i++) {
+            q[i][0] = tipX + (p[i][0] - tipX) * s;
+            q[i][1] = tipY + (p[i][1] - tipY) * s;
+        }
+        return q;
     }
 
     /** 食指 + 中指伸出，食中指指尖中点在画面 (mx,my)。 */

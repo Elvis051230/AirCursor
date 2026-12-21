@@ -168,6 +168,12 @@ public class GestureEngine {
     /** 累计补偿角度上限（弧度，约 43°），防止长时间朝一个方向转动后小角度近似误差放大 */
     private static final float ROT_ACCUM_MAX = 0.75f;
 
+    // ---- 桌面图标磁吸（由 FloatingService 在桌面时喂入图标中心坐标；其它界面目标为空，不生效）----
+    /** 磁吸作用半径（占屏宽比例）：指尖进入图标周围这个范围就开始被平滑吸向图标中心 */
+    public static final float SNAP_RADIUS_RATIO = 0.125f;
+    /** 已吸住后，指尖离开图标中心超过 作用半径 × 该倍数 才放开（滞回：避免在图标边缘反复脱吸 / 重吸） */
+    private static final float SNAP_RELEASE_FACTOR = 1.30f;
+
     private final Listener listener;
 
     private float screenW = 1080f;
@@ -283,6 +289,19 @@ public class GestureEngine {
      */
     private float accRotX = 0f, accRotY = 0f, accRotZ = 0f;
 
+    // ---- 桌面图标磁吸状态 ----
+    /** 图标中心坐标数组 [x0,y0,x1,y1,...]（整屏像素坐标）；为 null 时不做磁吸 */
+    private volatile float[] snapTargets = null;
+    /** 当前吸住的图标中心（滞回锁定，避免在两个图标之间来回跳） */
+    private boolean snapLockActive = false;
+    private float snapLockX = 0f;
+    private float snapLockY = 0f;
+    /** 本帧光标是否处于“已吸附到图标中心”状态（供悬浮光标画反馈用） */
+    private boolean snapped = false;
+    /** 对外输出的光标坐标（经磁吸后的位置；点击也用这个坐标，保证点中图标中心） */
+    private float dispX = 0f;
+    private float dispY = 0f;
+
     public GestureEngine(Listener listener) {
         this.listener = listener;
     }
@@ -361,6 +380,19 @@ public class GestureEngine {
         return backHomeZone;
     }
 
+    /**
+     * 设置当前可用于磁吸的图标中心（整屏像素坐标，[x0,y0,x1,y1,...]）。
+     * 仅在桌面（Launcher）时由 FloatingService 通过无障碍节点拿到图标位置后传入；其它界面传 null 即可关闭磁吸。
+     */
+    public void setSnapTargets(float[] xy) {
+        snapTargets = (xy != null && xy.length >= 2) ? xy : null;
+    }
+
+    /** 光标当前是否已吸附到某个图标中心（悬浮层据此画“已吸附”反馈）。 */
+    public boolean isSnapped() {
+        return snapped;
+    }
+
     /** 仅调试自检用：内部状态摘要。 */
     String debugState() {
         return "mode=" + mode + " raw=" + rawCount + " rawFrames=" + rawCountFrames
@@ -393,6 +425,9 @@ public class GestureEngine {
         deviceMoving = false;
         deviceStillSince = -100000L;
         accRotX = accRotY = accRotZ = 0f;
+        snapTargets = null;
+        snapLockActive = false;
+        snapped = false;
         if (mode != MODE_NONE) {
             mode = MODE_NONE;
             listener.onModeChanged(MODE_NONE);
@@ -662,6 +697,7 @@ public class GestureEngine {
     private void enterMode(int newMode, long now) {
         mode = newMode;
         modeEnterTime = now;
+        snapped = false;
         if (newMode == MODE_BACK) {
             // 三指起手位置决定语义：在底部滑动区内起手 -> 上滑回主页；其余区域 -> 下滑返回
             float enterCy = mapY((py[8] + py[12] + py[16]) / 3f);
@@ -697,6 +733,8 @@ public class GestureEngine {
                 prevFrameValid = false;
                 cursorX = cx;
                 cursorY = cy;
+                dispX = cx;
+                dispY = cy;
                 cursorShown = true;
                 listener.onCursorMove(cx, cy);
                 break;
@@ -709,6 +747,8 @@ public class GestureEngine {
                 backLatched = false;
                 cursorX = cx;
                 cursorY = cy;
+                dispX = cx;
+                dispY = cy;
                 cursorShown = true;
                 listener.onCursorMove(cx, cy);
                 break;
@@ -796,7 +836,15 @@ public class GestureEngine {
             cursorFrozen = freeze;
         }
         cursorShown = true;
-        listener.onCursorMove(cursorX, cursorY);
+        // ---- 桌面图标磁吸：把光标平滑吸向最近的桌面图标中心，点击也落在吸附后的位置 ----
+        dispX = cursorX;
+        dispY = cursorY;
+        snapped = false;
+        float[] st = snapTargets;
+        if (st != null && st.length >= 2 && !deviceMoving) {
+            updateSnap(st);
+        }
+        listener.onCursorMove(dispX, dispY);
 
         long inMode = now - modeEnterTime;
         if (inMode < SETTLE_CURSOR_MS) {
@@ -854,9 +902,77 @@ public class GestureEngine {
         }
     }
 
+    /**
+     * 桌面图标磁吸：光标（未吸附的指尖映射位置 cursorX/cursorY）落在某个图标中心附近时，
+     * 把它平滑地压向该中心——离中心越近吸得越紧：
+     *   吸附后位置 = 中心 + (原位置 - 中心) × (d / R)²        （d 为到中心的距离，R 为作用半径）
+     * d = R 时与未吸附完全重合（进入吸附范围不会突然一跳），d → 0 时光标精确停在图标中心。
+     * 用 snapLock 做滞回：吸住后要离开到 1.3R 才放开，避免在图标边缘反复脱吸 / 重吸；
+     * 吸住期间如果手指在 [R, 1.3R] 之间游走，光标先跟手但仍锁定这个图标，回到 R 内立刻重新吸上。
+     */
+    private void updateSnap(float[] st) {
+        float r = screenW * SNAP_RADIUS_RATIO;
+        if (r <= 1f) {
+            return;
+        }
+        int n = st.length / 2;
+        if (snapLockActive) {
+            // 桌面翻页 / 图标刷新后，原来吸住的图标可能已经不在了
+            boolean exists = false;
+            for (int i = 0; i < n; i++) {
+                if (Math.abs(st[i * 2] - snapLockX) < 2f && Math.abs(st[i * 2 + 1] - snapLockY) < 2f) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                snapLockActive = false;
+            }
+        }
+        if (!snapLockActive) {
+            float bestD = Float.MAX_VALUE;
+            float bx = 0f, by = 0f;
+            for (int i = 0; i < n; i++) {
+                float tx = st[i * 2], ty = st[i * 2 + 1];
+                float d = (float) Math.hypot(cursorX - tx, cursorY - ty);
+                if (d < bestD) {
+                    bestD = d;
+                    bx = tx;
+                    by = ty;
+                }
+            }
+            if (bestD <= r) {
+                snapLockActive = true;
+                snapLockX = bx;
+                snapLockY = by;
+            }
+        }
+        if (!snapLockActive) {
+            return;
+        }
+        float dx = cursorX - snapLockX;
+        float dy = cursorY - snapLockY;
+        float d = (float) Math.hypot(dx, dy);
+        if (d > r * SNAP_RELEASE_FACTOR) {
+            snapLockActive = false;
+            return;
+        }
+        if (d <= 1e-3f) {
+            dispX = snapLockX;
+            dispY = snapLockY;
+            snapped = true;
+        } else if (d < r) {
+            float k = d / r;
+            k = k * k;
+            dispX = clamp(snapLockX + dx * k, 0f, screenW);
+            dispY = clamp(snapLockY + dy * k, 0f, screenH);
+            snapped = true;
+        }
+    }
+
     private void emitClick() {
-        float cx = clamp(cursorX, 2f, screenW - 2f);
-        float cy = clamp(cursorY, safeTop, screenH - safeBottom);
+        float cx = clamp(dispX, 2f, screenW - 2f);
+        float cy = clamp(dispY, safeTop, screenH - safeBottom);
         listener.onClick(cx, cy);
     }
 
@@ -876,6 +992,9 @@ public class GestureEngine {
             lastSwipeDir = 0;
             cursorX = cx;
             cursorY = cy;
+            dispX = cx;
+            dispY = cy;
+            snapped = false;
             cursorShown = true;
             listener.onCursorMove(cx, cy);
             return;
@@ -900,6 +1019,9 @@ public class GestureEngine {
 
         cursorX = cx;
         cursorY = cy;
+        dispX = cx;
+        dispY = cy;
+        snapped = false;
         cursorShown = true;
         listener.onCursorMove(cx, cy);
 
@@ -1000,6 +1122,9 @@ public class GestureEngine {
         float cy = mapY((py[8] + py[12] + py[16]) / 3f);
         cursorX = cx;
         cursorY = cy;
+        dispX = cx;
+        dispY = cy;
+        snapped = false;
         cursorShown = true;
         listener.onCursorMove(cx, cy);
 
