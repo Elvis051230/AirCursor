@@ -90,6 +90,75 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
     private ProcessCameraProvider cameraProvider;
     private volatile boolean cameraStarted = false;
     private volatile boolean cameraOpening = false;
+    // ---- 前置摄像头占用检测（如打开系统相机 / 扫码 / 视频通话时，系统会把摄像头从本服务收回）----
+    private CameraManager cameraManager;
+    private volatile String frontCameraId = null;
+    /** 前置摄像头正被其它应用占用（被系统收回）：暂停重试、屏内提示原因，对方释放后自动重新绑定恢复 */
+    private volatile boolean cameraOccupied = false;
+    private volatile long cameraOccupiedSince = 0L;
+    /** 本服务自己 unbindAll / 重新绑定的时间戳：紧随其后的短暂 unavailable 回调不算“被其它应用占用” */
+    private volatile long selfRebindTime = 0L;
+    /** 开始尝试绑定摄像头的时刻：用于检测 onCameraAvailable 不回调等异常情况下 bind 卡死 */
+    private volatile long cameraOpeningSince = 0L;
+    private final Runnable resumeCameraTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!isRunning || simActive || cameraOccupied) {
+                return;
+            }
+            if (cameraOpening) {
+                long since = cameraOpeningSince;
+                if (since > 0 && SystemClock.uptimeMillis() - since < 1500L) {
+                    mainHandler.postDelayed(this, 400L);
+                    return;
+                }
+                // 上一次绑定尝试卡住太久：强制复位后重新绑定
+                cameraOpening = false;
+                cameraStarted = false;
+            }
+            Diag.log(FloatingService.this, "CAM resume after occupied");
+            if (engine != null) {
+                engine.reset();
+            }
+            restartCamera();
+        }
+    };
+    private final CameraManager.AvailabilityCallback cameraAvailabilityCallback =
+            new CameraManager.AvailabilityCallback() {
+        @Override
+        public void onCameraUnavailable(String cameraId) {
+            if (frontCameraId != null && frontCameraId.equals(cameraId)) {
+                if (SystemClock.uptimeMillis() - selfRebindTime < 300L) {
+                    return; // 本服务自己解绑 / 重绑引起的短暂不可用
+                }
+                boolean newly = !cameraOccupied;
+                cameraOccupied = true;
+                cameraOccupiedSince = SystemClock.uptimeMillis();
+                if (newly) {
+                    Diag.log(FloatingService.this, "CAM occupied by other app");
+                    if (engine != null) {
+                        engine.reset();
+                    }
+                }
+            }
+        }
+
+        @Override
+        public void onCameraAvailable(String cameraId) {
+            if (frontCameraId != null && frontCameraId.equals(cameraId)) {
+                long now = SystemClock.uptimeMillis();
+                boolean wasOccupied = cameraOccupied;
+                cameraOccupied = false; // 摄像头已可用：无论之前是否误判，都解除暂停状态
+                if (wasOccupied) {
+                    Diag.log(FloatingService.this, "CAM released by other app");
+                    if (now - selfRebindTime >= 300L && isRunning && !simActive && mainHandler != null) {
+                        mainHandler.removeCallbacks(resumeCameraTask);
+                        mainHandler.postDelayed(resumeCameraTask, 350L);
+                    }
+                }
+            }
+        }
+    };
     private long lastProcessedTime = 0L;
     /** 上一帧画面平均亮度（0~255），用于判断“光线太暗” */
     private float lastMeanY = 128f;
@@ -134,6 +203,7 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
     private float sensorShortMm = 0f;
     private boolean focalResolved = false;
     private boolean lastLoggedMoving = false;
+    private boolean lastLoggedShaking = false;
 
     private final SensorEventListener motionListener = new SensorEventListener() {
         @Override
@@ -214,11 +284,27 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
                 mainHandler.postDelayed(this, 2000L);
                 return;
             }
-            if (cameraStarted && !cameraOpening && now - lastBindTime > 3000L
-                    && now - lastProcessedTime > 3000L) {
+            if (cameraOpening && cameraOpeningSince > 0 && now - cameraOpeningSince > 4000L) {
+                // 绑定调用迟迟没有完成（个别机型在摄像头被抢占时 bind 不返回也不抛错）：强制复位
+                Log.w(TAG, "Watchdog: camera open timeout, reset");
+                Diag.log(FloatingService.this, "CAM open timeout reset");
+                cameraOpening = false;
+                cameraStarted = false;
+                selfRebindTime = 0L;
+            }
+            if (cameraOccupied) {
+                // 摄像头被其它应用（相机 / 扫码 / 视频通话等）占用：不要反复抢绑，等对方释放后由可用性回调恢复。
+                // 但若画面实际已经恢复流动，以真实画面为准解除暂停。
+                if (now - lastProcessedTime < 1500L) {
+                    cameraOccupied = false;
+                    Diag.log(FloatingService.this, "CAM flowing in watchdog, clear occupied");
+                }
+            } else if (!cameraOpening && now - lastBindTime > 3000L && now - lastProcessedTime > 3000L) {
                 Log.w(TAG, "Watchdog: camera frames stalled, restarting front camera");
                 restartCamera();
             }
+            // 没有新画面时（如摄像头被占用）analyze 不会被调用，这里定期刷新屏内原因提示
+            refreshHint(now);
             mainHandler.postDelayed(this, 2000L);
         }
     };
@@ -278,24 +364,35 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
         return true;
     }
 
+    /** 连续几次采集失败才清空磁吸目标（容忍无障碍节点偶发返回 null / 手势切换瞬间的抖动，避免磁吸忽有忽无） */
+    private int snapNullStreak = 0;
+
     /** 刷新桌面图标中心并交给引擎做磁吸；离开桌面 / 非光标模式时清空，磁吸自动失效。 */
     private void pollSnapTargets() {
         GestureEngine eng = engine;
         if (eng == null) {
             return;
         }
-        if ((simActive && !simSnap) || eng.getMode() != GestureEngine.MODE_CURSOR || !AirAccessibilityService.isReady()) {
-            if (snapTargetCount != 0 || lastSnapTargets != null) {
-                lastSnapTargets = null;
-                snapTargetCount = 0;
-                eng.setSnapTargets(null);
-                Diag.log(this, "SNAP off");
-            }
-            return;
-        }
-        float[] targets = AirAccessibilityService.collectHomeSnapTargets(this);
+        boolean active = !(simActive && !simSnap) && eng.getMode() == GestureEngine.MODE_CURSOR && AirAccessibilityService.isReady();
+        float[] targets = active ? AirAccessibilityService.collectHomeSnapTargets(this) : null;
         if (targets == null || targets.length < 2) {
+            snapNullStreak++;
+            // 容忍一次瞬时失败：保留上一轮目标，磁吸不中断
+            if (snapNullStreak < 2 && lastSnapTargets != null) {
+                return;
+            }
             targets = null;
+            if (!active) {
+                if (snapTargetCount != 0 || lastSnapTargets != null) {
+                    lastSnapTargets = null;
+                    snapTargetCount = 0;
+                    eng.setSnapTargets(null);
+                    Diag.log(this, "SNAP off");
+                }
+                return;
+            }
+        } else {
+            snapNullStreak = 0;
         }
         if (!sameTargets(targets, lastSnapTargets)) {
             lastSnapTargets = targets;
@@ -439,6 +536,13 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
                 }
                 sensorManager = null;
             }
+            if (cameraManager != null) {
+                try {
+                    cameraManager.unregisterAvailabilityCallback(cameraAvailabilityCallback);
+                } catch (Exception ignored) {
+                }
+                cameraManager = null;
+            }
             if (simDriver != null) {
                 simDriver.stop();
             }
@@ -476,6 +580,20 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
             Log.w(TAG, "setup motion sensors failed", t);
         }
         readCameraFocalInfo();
+        setupCameraAvailability();
+    }
+
+    /** 监听前置摄像头的可用性：被其它应用占用 / 释放时及时暂停与恢复。 */
+    private void setupCameraAvailability() {
+        try {
+            cameraManager = (CameraManager) getSystemService(CAMERA_SERVICE);
+            if (cameraManager != null) {
+                cameraManager.registerAvailabilityCallback(
+                        ContextCompat.getMainExecutor(this), cameraAvailabilityCallback);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "register camera availability failed", t);
+        }
     }
 
     private void readCameraFocalInfo() {
@@ -490,6 +608,7 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
                 if (facing == null || facing != CameraCharacteristics.LENS_FACING_FRONT) {
                     continue;
                 }
+                frontCameraId = id;
                 float[] fl = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
                 SizeF ps = cc.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
                 if (fl != null && fl.length > 0 && ps != null) {
@@ -710,7 +829,11 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
         if (cameraOpening || cameraProvider == null && cameraStarted) {
             return;
         }
+        if (cameraOccupied) {
+            return; // 前置摄像头正被其它应用占用，等释放回调再恢复
+        }
         cameraOpening = true;
+        cameraOpeningSince = SystemClock.uptimeMillis();
         final ListenableFuture<ProcessCameraProvider> future = ProcessCameraProvider.getInstance(this);
         future.addListener(() -> {
             if (!isRunning) {
@@ -744,8 +867,9 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
             } catch (Exception e) {
                 cameraOpening = false;
                 cameraStarted = false;
+                cameraOpeningSince = 0L;
                 Log.e(TAG, "start camera failed, retry in 1.5s", e);
-                if (isRunning) {
+                if (isRunning && !cameraOccupied) {
                     mainHandler.postDelayed(this::startCamera, 1500L);
                 }
             }
@@ -756,6 +880,7 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
         if (cameraOpening) {
             return;
         }
+        selfRebindTime = SystemClock.uptimeMillis();
         cameraStarted = false;
         try {
             if (cameraProvider != null) {
@@ -922,6 +1047,11 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
                 // 自检仿真期间由 SimDriver 直接喂合成手部关键点，真实画面不参与识别
                 return;
             }
+            if (cameraOccupied) {
+                // 画面已经在流动 = 相机实际可用：以真实画面为准解除“被占用”状态（部分机型不回调 onCameraAvailable）
+                cameraOccupied = false;
+                Diag.log(this, "CAM frames flowing, clear occupied");
+            }
             // 每帧喂入手机运动状态（陀螺仪角速度 + 线性加速度），引擎据此在手机晃动时稳住光标、抑制误点击
             engine.setDeviceMotion(lastGyroSpeed, lastLinAccel, now);
 
@@ -1009,6 +1139,12 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
                 Diag.log(this, String.format(Locale.US, "MOTION moving=%s gyro=%.2f acc=%.2f",
                         mv, lastGyroSpeed, lastLinAccel));
             }
+            boolean sk = engine.isDeviceShaking();
+            if (sk != lastLoggedShaking) {
+                lastLoggedShaking = sk;
+                Diag.log(this, String.format(Locale.US, "SHAKE on=%s gyro=%.2f acc=%.2f",
+                        sk, lastGyroSpeed, lastLinAccel));
+            }
         } catch (Throwable t) {
             Log.w(TAG, "analyze frame error", t);
         } finally {
@@ -1037,8 +1173,10 @@ public class FloatingService extends LifecycleService implements GestureEngine.L
             return;
         }
         String hint = null;
-        if (now - lastProcessedTime > 1600L) {
-            hint = "相机没有画面：可能被其他应用占用，或后台被限制，请回到本应用重新启用";
+        if (cameraOccupied) {
+            hint = "相机正被其他应用占用（如相机 / 扫码 / 视频通话），隔空操控已暂停；退出该应用后自动恢复";
+        } else if (now - lastProcessedTime > 1600L) {
+            hint = "相机没有画面：可能正被相机 / 扫码 / 视频通话占用；退出该应用后会自动恢复";
         }
         if (hint == null) {
             switch (engine.getStatus()) {

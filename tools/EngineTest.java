@@ -404,6 +404,54 @@ public class EngineTest {
         check("snap: no snapping when targets cleared (" + lastCx + "," + lastCy + ")",
                 !engine.isSnapped() && Math.abs(lastCx - 671) <= 3);
 
+        // ---------- 16. v2.9.6：磁吸更牢（核心区钉在中心 / 三次方过渡）、拿在手里轻度移动时磁吸与点击照常 ----------
+        events.clear();
+        engine.reset();
+        engine.setDeviceMotion(0f, 0f, t);
+        engine.setSnapTargets(new float[]{700f, 814f, 300f, 500f});
+        // 指尖偏离中心约 33px，仍在核心区（0.32×R=0.32×162≈52px）内 → 光标直接钉在图标正中心
+        frameN(pointHand(222, 520), 16);
+        check("snap v2.9.6: core zone pins to icon center (" + lastCx + "," + lastCy + ")",
+                engine.isSnapped() && Math.abs(lastCx - 700) <= 2 && Math.abs(lastCy - 814) <= 2);
+        // 指尖在作用半径内任意位置（未吸附位置约 813，离中心约 0.7R）→ 最终精确吸附到图标中心 700
+        frameN(pointHand(194, 520), 16);
+        check("snap v2.9.6: transition zone settles exactly on icon center (" + lastCx + "," + lastCy + ")",
+                engine.isSnapped() && Math.abs(lastCx - 700) <= 1 && Math.abs(lastCy - 814) <= 1);
+        // 吸住后指尖在脱锁半径内游走（未吸附位置约 764，离中心约 64px）→ 光标仍钉在图标正中心不动
+        frameN(pointHand(210, 520), 16);
+        check("snap v2.9.6: stays pinned at icon center while finger wanders inside release radius (" + lastCx + "," + lastCy + ")",
+                engine.isSnapped() && lastCx == 700 && lastCy == 814);
+        // 轻度移动（陀螺仪 0.6 rad/s、加速度 1.0 m/s²：moving 但不算明显晃动）→ 磁吸照常生效
+        events.clear();
+        for (int i = 0; i < 16; i++) {
+            t += 40;
+            engine.setDeviceMotion(0.6f, 1.0f, t);
+            feedHand(pointHand(240, 520), t);
+        }
+        check("snap v2.9.6: mild motion still snaps (" + lastCx + "," + lastCy + ") moving=" + engine.isDeviceMoving() + " shaking=" + engine.isDeviceShaking(),
+                engine.isDeviceMoving() && !engine.isDeviceShaking() && engine.isSnapped()
+                        && Math.abs(lastCx - 700) <= 3 && Math.abs(lastCy - 814) <= 3);
+        // 轻度移动时捏合点击仍然可用
+        events.clear();
+        for (int i = 0; i < 4; i++) {
+            t += 40;
+            engine.setDeviceMotion(0.6f, 1.0f, t);
+            feedHand(pinch15, t);
+        }
+        String c16 = firstPrefix("CLICK");
+        check("snap v2.9.6: pinch click works during mild motion (" + c16 + ")", c16 != null);
+        // 明显晃动（2.0 rad/s / 4.0 m/s²）时仍有保护：不点击
+        events.clear();
+        engine.reset();
+        engine.setDeviceMotion(0f, 0f, t);
+        engine.setSnapTargets(new float[]{700f, 814f});
+        frameN(pointHand(240, 520), 14);
+        for (int i = 0; i < 6; i++) { t += 40; engine.setDeviceMotion(2.0f, 4.0f, t); feedHand(pointHand(240, 520), t); }
+        events.clear();
+        for (int i = 0; i < 4; i++) { t += 40; engine.setDeviceMotion(2.0f, 4.0f, t); feedHand(pinch15, t); }
+        check("snap v2.9.6: strong shaking still blocks click (" + events + ") shaking=" + engine.isDeviceShaking(),
+                engine.isDeviceShaking() && !hasPrefix("CLICK"));
+
         System.out.println(events);
         if (fail == 0) System.out.println("ALL TESTS PASSED");
         else { System.out.println("FAILURES: " + fail); System.exit(1); }

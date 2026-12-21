@@ -143,6 +143,9 @@ public class GestureEngine {
     private static final float DEVICE_GYRO_ON = 0.30f;
     /** 线性加速度超过该值（米/秒²）视为手机在移动 */
     private static final float DEVICE_ACCEL_ON = 1.8f;
+    /** 角速度超过该值（弧度/秒，≈69°/秒）或加速度超过下值，视为手机“明显晃动”：才暂停点击 / 冻结 / 滑动判定 */
+    private static final float DEVICE_SHAKE_GYRO = 1.20f;
+    private static final float DEVICE_SHAKE_ACCEL = 3.0f;
     /** 都低于阈值并保持这么久才认为手机恢复静止 */
     private static final long DEVICE_STILL_MS = 160L;
 
@@ -170,9 +173,11 @@ public class GestureEngine {
 
     // ---- 桌面图标磁吸（由 FloatingService 在桌面时喂入图标中心坐标；其它界面目标为空，不生效）----
     /** 磁吸作用半径（占屏宽比例）：指尖进入图标周围这个范围就开始被平滑吸向图标中心 */
-    public static final float SNAP_RADIUS_RATIO = 0.125f;
+    public static final float SNAP_RADIUS_RATIO = 0.15f;
     /** 已吸住后，指尖离开图标中心超过 作用半径 × 该倍数 才放开（滞回：避免在图标边缘反复脱吸 / 重吸） */
-    private static final float SNAP_RELEASE_FACTOR = 1.30f;
+    private static final float SNAP_RELEASE_FACTOR = 1.25f;
+    /** 吸住后光标向图标正中心收拢的缓动系数（每帧）：约 4~5 帧（0.15 秒左右）稳稳停在正中，不瞬移也不拖沓 */
+    private static final float SNAP_EASE = 0.55f;
 
     private final Listener listener;
 
@@ -279,6 +284,9 @@ public class GestureEngine {
     // ---- 手机运动状态（由 FloatingService 的传感器监听每帧喂进来；单测 / 仿真可直接调用） ----
     private float gyroLP = 0f;
     private boolean deviceMoving = false;
+    /** 明显晃动（比 deviceMoving 更严重）：只有这时才暂停点击 / 冻结 / 滑动，轻度移动时一切照常，保证拿在手里也能稳定操作 */
+    private boolean deviceShaking = false;
+    private long shakeStillSince = -100000L;
     private long deviceStillSince = -100000L;
 
     // ---- 摄像头旋转补偿（陀螺仪积分得到的弧度，设备坐标系：X 右 / Y 上 / Z 出屏） ----
@@ -296,6 +304,10 @@ public class GestureEngine {
     private boolean snapLockActive = false;
     private float snapLockX = 0f;
     private float snapLockY = 0f;
+    /** 吸附显示位置（平滑收拢到图标中心），与未吸附的指尖位置 cursorX/cursorY 分开保存 */
+    private boolean snapDispValid = false;
+    private float snapDispX = 0f;
+    private float snapDispY = 0f;
     /** 本帧光标是否处于“已吸附到图标中心”状态（供悬浮光标画反馈用） */
     private boolean snapped = false;
     /** 对外输出的光标坐标（经磁吸后的位置；点击也用这个坐标，保证点中图标中心） */
@@ -337,6 +349,11 @@ public class GestureEngine {
         return deviceMoving;
     }
 
+    /** 手机是否处于明显晃动状态（会暂停点击 / 冻结 / 滑动判定）。 */
+    public boolean isDeviceShaking() {
+        return deviceShaking;
+    }
+
     /** 摄像头等效焦距（像素，按分析画面宽度计），用于陀螺仪旋转补偿。 */
     public void setCameraFocal(float f) {
         if (f > 1f && !Float.isNaN(f)) {
@@ -372,6 +389,12 @@ public class GestureEngine {
             deviceStillSince = now;
         } else if (deviceMoving && now - deviceStillSince > DEVICE_STILL_MS) {
             deviceMoving = false;
+        }
+        if (gyroLP > DEVICE_SHAKE_GYRO || a > DEVICE_SHAKE_ACCEL) {
+            deviceShaking = true;
+            shakeStillSince = now;
+        } else if (deviceShaking && now - shakeStillSince > DEVICE_STILL_MS) {
+            deviceShaking = false;
         }
     }
 
@@ -423,10 +446,12 @@ public class GestureEngine {
         lastMoveTime = -100000L;
         gyroLP = 0f;
         deviceMoving = false;
+        deviceShaking = false;
         deviceStillSince = -100000L;
         accRotX = accRotY = accRotZ = 0f;
         snapTargets = null;
         snapLockActive = false;
+        snapDispValid = false;
         snapped = false;
         if (mode != MODE_NONE) {
             mode = MODE_NONE;
@@ -536,7 +561,7 @@ public class GestureEngine {
         }
         // 手短暂丢失（一两帧运动模糊）期间 accRot 照常累积（setFrameRotation 每帧都调用），
         // 下一帧检测到手时按总旋转一起补偿，光标不漂。
-        if (now - lastHandTime > (deviceMoving ? HAND_LOST_MOVING_MS : HAND_LOST_MS)) {
+        if (now - lastHandTime > (deviceShaking ? HAND_LOST_MOVING_MS : HAND_LOST_MS)) {
             if (status != STATUS_TOO_FAR) {
                 status = STATUS_NO_HAND;
             }
@@ -622,7 +647,7 @@ public class GestureEngine {
         // 否则会出现“光标突然卡住/消失又出现”的观感；短暂容忍后再收起（握拳仍会收起光标）
         if (rawCount == 0 && mode == MODE_CURSOR) {
             zeroCountStreak++;
-            if (zeroCountStreak <= (deviceMoving ? ZERO_COUNT_GRACE_MOVING_FRAMES : ZERO_COUNT_GRACE_FRAMES)) {
+            if (zeroCountStreak <= (deviceShaking ? ZERO_COUNT_GRACE_MOVING_FRAMES : ZERO_COUNT_GRACE_FRAMES)) {
                 rawCount = 1;
             }
         } else {
@@ -774,7 +799,7 @@ public class GestureEngine {
         float pinchD = dist(4, 8) / scale;
         boolean freeze = cursorFrozen ? (pinchD < PINCH_FREEZE_OFF) : (pinchD < PINCH_FREEZE_ON);
         // 手机正在晃动时，关键点几何会临时变形（拇食指比例忽大忽小）：既不冻结光标，也不判点击
-        if (deviceMoving) {
+        if (deviceShaking) {
             freeze = false;
         }
 
@@ -797,8 +822,8 @@ public class GestureEngine {
             }
         }
 
-        double betaScale = deviceMoving ? FILTER_BETA_SCALE_MOVING : 1.0;
-        double leadSec = deviceMoving ? FILTER_LEAD_MOVING_SEC : FILTER_LEAD_SEC;
+        double betaScale = deviceShaking ? FILTER_BETA_SCALE_MOVING : 1.0;
+        double leadSec = deviceShaking ? FILTER_LEAD_MOVING_SEC : FILTER_LEAD_SEC;
         if (!cursorInit) {
             filterX.reset();
             filterY.reset();
@@ -820,7 +845,7 @@ public class GestureEngine {
                 float fy = (float) filterY.filter(ty, tSec, betaScale, leadSec);
                 // 限速：单帧最大位移封顶，防止偶发跳点 / 关键点错位 / 相机猛抖一下把光标甩到大半个屏幕外；
                 // 手真的快速移动时目标持续存在，下一帧继续追，只是变成平滑滑过去而不是“瞬移”。
-                float maxStep = screenW * (deviceMoving ? CURSOR_MAX_STEP_RATIO_MOVING : CURSOR_MAX_STEP_RATIO);
+                float maxStep = screenW * (deviceShaking ? CURSOR_MAX_STEP_RATIO_MOVING : CURSOR_MAX_STEP_RATIO);
                 float ddx = fx - cursorX;
                 float ddy = fy - cursorY;
                 float dd = (float) Math.hypot(ddx, ddy);
@@ -841,7 +866,7 @@ public class GestureEngine {
         dispY = cursorY;
         snapped = false;
         float[] st = snapTargets;
-        if (st != null && st.length >= 2 && !deviceMoving) {
+        if (st != null && st.length >= 2) {
             updateSnap(st);
         }
         listener.onCursorMove(dispX, dispY);
@@ -854,8 +879,8 @@ public class GestureEngine {
         boolean clickCooledDown = (now - lastClickTime) > CLICK_COOLDOWN_MS;
         boolean indexLooksOut = indexOut(scale);
 
-        if (deviceMoving) {
-            // 手机在晃动：这一帧不累计捏合、不触发点击（运动模糊下几何不可靠，容易误点）
+        if (deviceShaking) {
+            // 手机明显晃动：这一帧不累计捏合、不触发点击（运动模糊下几何不可靠，容易误点）
             pinchFrames = 0;
             pinchRearmFrames = 0;
             return;
@@ -903,12 +928,11 @@ public class GestureEngine {
     }
 
     /**
-     * 桌面图标磁吸：光标（未吸附的指尖映射位置 cursorX/cursorY）落在某个图标中心附近时，
-     * 把它平滑地压向该中心——离中心越近吸得越紧：
-     *   吸附后位置 = 中心 + (原位置 - 中心) × (d / R)²        （d 为到中心的距离，R 为作用半径）
-     * d = R 时与未吸附完全重合（进入吸附范围不会突然一跳），d → 0 时光标精确停在图标中心。
-     * 用 snapLock 做滞回：吸住后要离开到 1.3R 才放开，避免在图标边缘反复脱吸 / 重吸；
-     * 吸住期间如果手指在 [R, 1.3R] 之间游走，光标先跟手但仍锁定这个图标，回到 R 内立刻重新吸上。
+     * 桌面图标磁吸：光标（未吸附的指尖映射位置 cursorX/cursorY）进入某个图标中心周围 R 范围后，
+     * 立即“咬住”这个图标，显示位置平滑收拢并**最终精确停在图标正中心**（不再按距离只拉近一部分）；
+     * 之后只要指尖还在 1.25R 脱锁半径内，无论怎么轻微晃动 / 游走，光标都钉在图标中心不动，手感牢、点得准。
+     * 超过 1.25R 才脱开、恢复跟随手指；脱开后在 R 内再次进入会重新吸住。
+     * 手机在手里轻度移动 / 转动时磁吸照常生效（陀螺仪已做旋转补偿）。
      */
     private void updateSnap(float[] st) {
         float r = screenW * SNAP_RADIUS_RATIO;
@@ -927,6 +951,7 @@ public class GestureEngine {
             }
             if (!exists) {
                 snapLockActive = false;
+                snapDispValid = false;
             }
         }
         if (!snapLockActive) {
@@ -945,34 +970,45 @@ public class GestureEngine {
                 snapLockActive = true;
                 snapLockX = bx;
                 snapLockY = by;
+                snapDispX = cursorX;
+                snapDispY = cursorY;
+                snapDispValid = true;
             }
         }
         if (!snapLockActive) {
             return;
         }
-        float dx = cursorX - snapLockX;
-        float dy = cursorY - snapLockY;
-        float d = (float) Math.hypot(dx, dy);
+        float d = (float) Math.hypot(cursorX - snapLockX, cursorY - snapLockY);
         if (d > r * SNAP_RELEASE_FACTOR) {
             snapLockActive = false;
+            snapDispValid = false;
             return;
         }
-        if (d <= 1e-3f) {
-            dispX = snapLockX;
-            dispY = snapLockY;
-            snapped = true;
-        } else if (d < r) {
-            float k = d / r;
-            k = k * k;
-            dispX = clamp(snapLockX + dx * k, 0f, screenW);
-            dispY = clamp(snapLockY + dy * k, 0f, screenH);
-            snapped = true;
+        if (!snapDispValid) {
+            snapDispX = cursorX;
+            snapDispY = cursorY;
+            snapDispValid = true;
         }
+        // 平滑收拢到图标正中心，最后精确落在中心（不抖动、不停在偏心的位置）
+        snapDispX += (snapLockX - snapDispX) * SNAP_EASE;
+        snapDispY += (snapLockY - snapDispY) * SNAP_EASE;
+        if (Math.abs(snapLockX - snapDispX) < 0.6f) {
+            snapDispX = snapLockX;
+        }
+        if (Math.abs(snapLockY - snapDispY) < 0.6f) {
+            snapDispY = snapLockY;
+        }
+        dispX = clamp(snapDispX, 0f, screenW);
+        dispY = clamp(snapDispY, 0f, screenH);
+        snapped = true;
     }
 
     private void emitClick() {
-        float cx = clamp(dispX, 2f, screenW - 2f);
-        float cy = clamp(dispY, safeTop, screenH - safeBottom);
+        // 已吸附时点击一定落在图标正中心（即使收拢动画还没走完）
+        float px = (snapLockActive && snapped) ? snapLockX : dispX;
+        float py = (snapLockActive && snapped) ? snapLockY : dispY;
+        float cx = clamp(px, 2f, screenW - 2f);
+        float cy = clamp(py, safeTop, screenH - safeBottom);
         listener.onClick(cx, cy);
     }
 
@@ -980,8 +1016,8 @@ public class GestureEngine {
         float cx = mapX((px[8] + px[12]) * 0.5f);
         float cy = mapY((py[8] + py[12]) * 0.5f);
 
-        if (deviceMoving) {
-            // 手机在晃动：画面里的位移大多是相机在动，不可靠。起点跟随光标、原地等待，不派发任何滑动
+        if (deviceShaking) {
+            // 手机明显晃动：画面里的位移大多是相机在动，不可靠。起点跟随光标、原地等待，不派发任何滑动
             prevFrameX = cx;
             prevFrameY = cy;
             prevFrameValid = true;
@@ -1128,8 +1164,8 @@ public class GestureEngine {
         cursorShown = true;
         listener.onCursorMove(cx, cy);
 
-        if (deviceMoving) {
-            // 手机在晃动：重新锚定，不判定返回 / 回主页
+        if (deviceShaking) {
+            // 手机明显晃动：重新锚定，不判定返回 / 回主页
             backStartY = cy;
             backStartTime = now;
             return;
