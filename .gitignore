@@ -1,0 +1,28 @@
+# Gradle / Android 构建产物
+.gradle/
+build/
+app/build/
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# 本机路径与签名信息（不入库）
+local.properties
+keystore.properties
+keystore/
+*.jks
+*.keystore
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+*.swp
+
+# 打包产物
+*.apk
+*.aab
+
+# 仓库内附带的安装包（仅 dist 目录允许）
+!dist/*.apk

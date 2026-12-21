@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- outer halo -->
+    <path
+        android:fillColor="#143A52"
+        android:pathData="M54,26a28,28 0 1,0 0.01,0z" />
+    <!-- ring -->
+    <path
+        android:pathData="M54,30a24,24 0 1,0 0.01,0z"
+        android:strokeColor="#38D6FF"
+        android:strokeWidth="4.5"
+        android:fillColor="#00000000" />
+    <!-- center dot -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,47a7,7 0 1,0 0.01,0z" />
+    <!-- tap ripple -->
+    <path
+        android:pathData="M54,38a16,16 0 1,0 0.01,0z"
+        android:strokeColor="#7FE7FF"
+        android:strokeWidth="2"
+        android:strokeAlpha="0.7"
+        android:fillColor="#00000000" />
+</vector>
